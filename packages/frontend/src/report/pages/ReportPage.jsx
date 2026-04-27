@@ -5,7 +5,7 @@ import ReportSummary from '../components/ReportSummary.jsx';
 import AgentTabs from '../components/AgentTabs.jsx';
 import ScreenshotGallery from '../components/ScreenshotGallery.jsx';
 import Recommendations from '../components/Recommendations.jsx';
-import { generatePdf } from '../../pdf/pdf-generator.js';
+import generatePdf from '../../pdf/pdf-generator.js';
 
 /**
  * Página completa del informe de una ejecución.

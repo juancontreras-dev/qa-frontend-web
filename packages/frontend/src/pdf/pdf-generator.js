@@ -1,347 +1,332 @@
-import jsPDF from 'jspdf';
-import 'jspdf-autotable';
-import {
-  PAGE,
-  AGENT_LABELS,
-  SEVERITY_LABELS,
-  SEVERITY_COLORS,
-  STATUS_COLORS,
-  BRAND_COLOR,
-  PRIORITY_MAP,
-  TABLE_STYLES,
-  aggregateSeverityCounts,
-  getTotalFindings,
-} from './pdf-template.js';
+import { jsPDF } from 'jspdf';
+import html2canvas from 'html2canvas';
+import reporteTemplate from './reporte-master.html?raw';
 
 /**
- * Genera un PDF completo del informe de auditoría.
- * Incluye: portada, resumen ejecutivo, páginas descubiertas, hallazgos por agente,
- * cabeceras de seguridad, pruebas de inyección, tarjetas de rendimiento,
- * capturas de pantalla y recomendaciones.
+ * Mapa de nombres de agentes a etiquetas en español.
+ * @type {Record<string, string>}
+ */
+const AGENT_LABELS = {
+  frontend_findings: 'Hallazgos Frontend',
+  accessibility: 'Accesibilidad',
+  security: 'Seguridad',
+  performance: 'Rendimiento',
+  design_system: 'Design System'
+};
+
+/**
+ * Mapa de severidad a clase CSS para tablas.
+ * @type {Record<string, string>}
+ */
+const SEV_CLASS = {
+  critical: 'sev-critical',
+  high: 'sev-high',
+  medium: 'sev-medium',
+  low: 'sev-low',
+  informative: 'sev-info'
+};
+
+/**
+ * Agrega conteos de severidad de todos los agentes.
+ * @param {Array} agentResults
+ * @returns {{critical: number, high: number, medium: number, low: number, informative: number}}
+ */
+const aggregateSeverity = (agentResults) => {
+  const counts = { critical: 0, high: 0, medium: 0, low: 0, informative: 0 };
+  for (const ar of (agentResults || [])) {
+    for (const f of (ar.findings || [])) {
+      if (counts[f.severity] !== undefined) counts[f.severity]++;
+    }
+  }
+  return counts;
+};
+
+/**
+ * Determina la clase CSS del color del score.
+ * @param {number} score
+ * @returns {string}
+ */
+const getScoreColorClass = (score) => {
+  if (score >= 80) return 'score-green';
+  if (score >= 60) return 'score-yellow';
+  return 'score-red';
+};
+
+/**
+ * Genera el diagnóstico general basado en el score.
+ * @param {number} score
+ * @param {Object} counts - Conteos de severidad
+ * @returns {string}
+ */
+const buildDiagnostic = (score, counts) => {
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  if (score >= 80) return `La aplicación presenta un buen estado general con ${total} hallazgo(s). Se recomienda atender los hallazgos menores para mantener la calidad.`;
+  if (score >= 60) return `La aplicación presenta un estado aceptable con ${total} hallazgo(s), incluyendo ${counts.critical} crítico(s) y ${counts.high} alto(s). Se recomienda priorizar la corrección de hallazgos de alta severidad.`;
+  return `La aplicación presenta problemas significativos con ${total} hallazgo(s), incluyendo ${counts.critical} crítico(s) y ${counts.high} alto(s). Se requiere atención inmediata en los hallazgos críticos.`;
+};
+
+/**
+ * Genera las filas HTML de hallazgos de frontend para la tabla.
+ * @param {Array} agentResults
+ * @returns {string} HTML de filas <tr>
+ */
+const buildFrontendFindingsRows = (agentResults) => {
+  const allFindings = (agentResults || [])
+    .filter(ar => ar.status === 'completed')
+    .flatMap(ar => (ar.findings || []).map(f => ({ ...f, agentName: ar.agentName })));
+
+  if (allFindings.length === 0) {
+    return '<tr><td colspan="5" style="text-align:center;color:#64748b;">No se detectaron hallazgos</td></tr>';
+  }
+
+  return allFindings.map(f => {
+    const sevClass = SEV_CLASS[f.severity] || 'sev-info';
+    const sevLabel = { critical: 'Crítico', high: 'Alto', medium: 'Medio', low: 'Bajo', informative: 'Info' }[f.severity] || f.severity;
+    const agentLabel = AGENT_LABELS[f.agentName] || f.agentName;
+    return `<tr>
+      <td><code>${f.findingId}</code></td>
+      <td class="${sevClass}">${sevLabel}</td>
+      <td>${agentLabel}</td>
+      <td>${(f.description || '').substring(0, 120)}</td>
+      <td style="font-size:10px;word-break:break-all;">${f.pageUrl || '—'}</td>
+    </tr>`;
+  }).join('\n');
+};
+
+/**
+ * Genera las tarjetas HTML de cabeceras de seguridad.
+ * @param {Array} agentResults
+ * @returns {string} HTML de tarjetas
+ */
+const buildSecurityHeadersRows = (agentResults) => {
+  const secAgent = (agentResults || []).find(ar => ar.agentName === 'security' && ar.status === 'completed');
+  if (!secAgent) return '<div style="color:#64748b;font-size:12px;">Agente de seguridad no ejecutado</div>';
+
+  const headers = secAgent.summary?.headerResults || secAgent.summary?.securityHeaders || [];
+  if (headers.length === 0) return '<div style="color:#64748b;font-size:12px;">Sin datos de cabeceras</div>';
+
+  return headers.map(h => {
+    const statusClass = { PASS: 'status-pass', WARN: 'status-warn', FAIL: 'status-fail' }[h.status] || '';
+    return `<div class="header-card">
+      <div class="hdr-name">${h.name || h.header}</div>
+      <div>Valor: ${h.value || '—'}</div>
+      <div class="hdr-status ${statusClass}">${h.status}</div>
+    </div>`;
+  }).join('\n');
+};
+
+/**
+ * Genera las filas HTML de pruebas de inyección.
+ * @param {Array} agentResults
+ * @returns {string} HTML de filas <tr>
+ */
+const buildSecurityProbeRows = (agentResults) => {
+  const secAgent = (agentResults || []).find(ar => ar.agentName === 'security' && ar.status === 'completed');
+  if (!secAgent) return '<tr><td colspan="6" style="text-align:center;color:#64748b;">No ejecutado</td></tr>';
+
+  const injectionFindings = (secAgent.findings || []).filter(f => f.metadata?.type === 'injection');
+  if (injectionFindings.length === 0) {
+    return '<tr><td colspan="6" style="text-align:center;color:#64748b;">No se detectaron vulnerabilidades de inyección</td></tr>';
+  }
+
+  return injectionFindings.map(f => {
+    const sevClass = SEV_CLASS[f.severity] || '';
+    const sevLabel = { critical: 'Crítico', high: 'Alto', medium: 'Medio', low: 'Bajo' }[f.severity] || f.severity;
+    return `<tr>
+      <td><code>${f.findingId}</code></td>
+      <td class="${sevClass}">${sevLabel}</td>
+      <td>${f.metadata?.injectionType?.toUpperCase() || '—'}</td>
+      <td>${f.pageUrl || '—'}</td>
+      <td class="${f.metadata?.status === 'FAIL' ? 'status-fail' : 'status-pass'}">${f.metadata?.status || '—'}</td>
+      <td style="font-size:10px;">${(f.description || '').substring(0, 80)}</td>
+    </tr>`;
+  }).join('\n');
+};
+
+/**
+ * Genera las tarjetas HTML de rendimiento.
+ * @param {Array} agentResults
+ * @returns {string} HTML de tarjetas
+ */
+const buildPerfCards = (agentResults) => {
+  const perfAgent = (agentResults || []).find(ar => ar.agentName === 'performance' && ar.status === 'completed');
+  if (!perfAgent) return '<div style="color:#64748b;font-size:12px;">Agente de rendimiento no ejecutado</div>';
+
+  const pageMetrics = perfAgent.summary?.pageMetrics || [];
+  if (pageMetrics.length === 0) return '<div style="color:#64748b;font-size:12px;">Sin métricas de rendimiento</div>';
+
+  return pageMetrics.map(pm => {
+    const vitals = pm.vitals || {};
+    const classifications = pm.classifications || {};
+    const metricsHtml = Object.entries(vitals).map(([key, val]) => {
+      const cls = classifications[key] || 'N/A';
+      const statusClass = { PASS: 'status-pass', WARN: 'status-warn', FAIL: 'status-fail' }[cls] || '';
+      const unit = key === 'CLS' ? '' : 's';
+      return `<div class="metric"><span>${key}</span><span class="${statusClass}">${typeof val === 'number' ? val.toFixed(2) : val}${unit} (${cls})</span></div>`;
+    }).join('');
+
+    return `<div class="perf-card">
+      <div class="page-url">${pm.pageUrl || '—'}</div>
+      ${pm.lighthouseScore !== null && pm.lighthouseScore !== undefined ? `<div class="metric"><strong>Lighthouse</strong><span>${pm.lighthouseScore}/100</span></div>` : ''}
+      ${metricsHtml}
+    </div>`;
+  }).join('\n');
+};
+
+/**
+ * Genera el HTML de capturas de pantalla.
+ * @param {Array} discoveredPages
+ * @returns {string} HTML de screenshots
+ */
+const buildScreenshots = (discoveredPages) => {
+  const withScreenshots = (discoveredPages || []).filter(p => p.screenshotBase64);
+  if (withScreenshots.length === 0) return '<div style="color:#64748b;font-size:12px;">No hay capturas disponibles</div>';
+
+  return withScreenshots.map(p =>
+    `<div class="screenshot-item">
+      <img src="data:image/png;base64,${p.screenshotBase64}" alt="${p.title || p.url}" />
+      <div class="caption">${p.title || p.url}</div>
+    </div>`
+  ).join('\n');
+};
+
+/**
+ * Genera el HTML de recomendaciones priorizadas.
+ * @param {Array} agentResults
+ * @returns {string} HTML de recomendaciones
+ */
+const buildRecommendations = (agentResults) => {
+  const priorities = [
+    { severity: 'critical', priority: 'P1', label: 'Crítica', cssClass: 'rec-p1' },
+    { severity: 'high', priority: 'P2', label: 'Alta', cssClass: 'rec-p2' },
+    { severity: 'medium', priority: 'P3', label: 'Media', cssClass: 'rec-p3' },
+    { severity: 'low', priority: 'P4', label: 'Baja', cssClass: 'rec-p4' }
+  ];
+
+  const allFindings = (agentResults || [])
+    .filter(ar => ar.status === 'completed')
+    .flatMap(ar => ar.findings || []);
+
+  const items = [];
+  for (const { severity, priority, label, cssClass } of priorities) {
+    const matches = allFindings.filter(f => f.severity === severity && f.recommendation);
+    for (const f of matches) {
+      items.push(`<li class="${cssClass}"><strong>[${priority}] ${f.findingId}</strong>: ${f.recommendation}</li>`);
+    }
+  }
+
+  return items.length > 0 ? items.join('\n') : '<li style="border-color:#16a34a;">Sin recomendaciones — la aplicación no presenta hallazgos significativos.</li>';
+};
+
+/**
+ * Genera el HTML de la lista de páginas visitadas.
+ * @param {Array} discoveredPages
+ * @returns {string} HTML de items <li>
+ */
+const buildPaginasLista = (discoveredPages) => {
+  if (!discoveredPages || discoveredPages.length === 0) return '<li>No se descubrieron páginas</li>';
+  return discoveredPages.map((p, i) =>
+    `<li><strong>${i + 1}.</strong> ${p.title || 'Sin título'} — <span style="color:#64748b;font-size:11px;">${p.url}</span></li>`
+  ).join('\n');
+};
+
+/**
+ * Reemplaza todos los placeholders en la plantilla HTML con datos reales.
  * @param {Object} execution - Datos completos de la ejecución
+ * @returns {string} HTML con datos reemplazados
  */
-export const generatePdf = (execution) => {
+const fillTemplate = (execution) => {
+  const counts = aggregateSeverity(execution.agentResults);
+  const totalFindings = Object.values(counts).reduce((a, b) => a + b, 0);
+  const score = execution.globalScore != null ? Math.round(execution.globalScore) : 0;
+  const timestamp = new Date(execution.createdAt).toLocaleString('es-CO');
+  const techStack = execution.techStack || {};
+  const stackText = [...(techStack.frameworks || []), ...(techStack.libraries || []), ...(techStack.server || [])].join(', ') || 'No detectado';
+  const hostname = new URL(execution.targetUrl).hostname;
+
+  let html = reporteTemplate;
+
+  const replacements = {
+    '{{SITE_NAME}}': hostname,
+    '{{AMBIENTE}}': 'Producción',
+    '{{TIMESTAMP}}': timestamp,
+    '{{URL_BASE}}': execution.targetUrl,
+    '{{PAGINAS}}': String(execution.discoveredPages?.length || 0),
+    '{{TOTAL_HALLAZGOS}}': String(totalFindings),
+    '{{STACK}}': stackText,
+    '{{SCORE}}': String(score),
+    '{{SCORE_COLOR_CLASS}}': getScoreColorClass(score),
+    '{{N_CRITICOS}}': String(counts.critical),
+    '{{N_ALTOS}}': String(counts.high),
+    '{{N_MEDIOS}}': String(counts.medium),
+    '{{N_BAJOS}}': String(counts.low + counts.informative),
+    '{{DIAGNOSTICO_GENERAL}}': buildDiagnostic(score, counts),
+    '{{PAGINAS_LISTA}}': buildPaginasLista(execution.discoveredPages),
+    '{{FRONTEND_FINDINGS_ROWS}}': buildFrontendFindingsRows(execution.agentResults),
+    '{{SECURITY_HEADERS_ROWS}}': buildSecurityHeadersRows(execution.agentResults),
+    '{{SECURITY_PROBE_ROWS}}': buildSecurityProbeRows(execution.agentResults),
+    '{{PERF_CARDS}}': buildPerfCards(execution.agentResults),
+    '{{SCREENSHOTS}}': buildScreenshots(execution.discoveredPages),
+    '{{RECOMMENDATIONS}}': buildRecommendations(execution.agentResults)
+  };
+
+  for (const [placeholder, value] of Object.entries(replacements)) {
+    html = html.replaceAll(placeholder, value);
+  }
+
+  return html;
+};
+
+/**
+ * Genera el PDF del informe de auditoría usando la plantilla reporte-master.html.
+ * Renderiza el HTML en un iframe oculto, captura cada página con html2canvas,
+ * y las agrega al PDF con jsPDF.
+ * @param {Object} execution - Datos completos de la ejecución (ExecutionResult)
+ * @returns {Promise<void>} Descarga el PDF automáticamente
+ */
+const generatePdf = async (execution) => {
+  const filledHtml = fillTemplate(execution);
+
+  // Crear iframe oculto para renderizar el HTML
+  const iframe = document.createElement('iframe');
+  iframe.style.cssText = 'position:fixed;left:-9999px;top:0;width:210mm;height:297mm;border:none;';
+  document.body.appendChild(iframe);
+
+  const iframeDoc = iframe.contentDocument || iframe.contentWindow.document;
+  iframeDoc.open();
+  iframeDoc.write(filledHtml);
+  iframeDoc.close();
+
+  // Esperar a que el contenido se renderice
+  await new Promise(resolve => setTimeout(resolve, 500));
+
+  const pages = iframeDoc.querySelectorAll('.page');
   const doc = new jsPDF('p', 'mm', 'a4');
-  const {
-    targetUrl,
-    baseDomain,
-    createdAt,
-    globalScore,
-    agentResults = [],
-    discoveredPages = [],
-    techStack = {},
-  } = execution;
 
-  const severityCounts = aggregateSeverityCounts(agentResults);
-  const totalFindings = getTotalFindings(agentResults);
+  for (let i = 0; i < pages.length; i++) {
+    const canvas = await html2canvas(pages[i], {
+      scale: 2,
+      useCORS: true,
+      allowTaint: true,
+      width: pages[i].scrollWidth,
+      height: pages[i].scrollHeight
+    });
 
-  addCoverPage(doc, { targetUrl, baseDomain, createdAt, globalScore, severityCounts, totalFindings, techStack });
-  addExecutiveSummary(doc, { agentResults, globalScore, severityCounts, totalFindings });
-  addDiscoveredPages(doc, discoveredPages);
-  addAgentFindings(doc, agentResults);
-  addSecuritySection(doc, agentResults);
-  addPerformanceSection(doc, agentResults);
-  addScreenshots(doc, discoveredPages);
-  addRecommendations(doc, agentResults);
+    const imgData = canvas.toDataURL('image/png');
+    const imgWidth = 210;
+    const imgHeight = (canvas.height * imgWidth) / canvas.width;
 
-  const hostname = extractHostname(targetUrl);
-  const dateStr = new Date(createdAt).toISOString().split('T')[0];
-  doc.save(`audit-${hostname}-${dateStr}.pdf`);
-};
-
-/**
- * Extrae el hostname de una URL.
- * @param {string} url - URL completa
- * @returns {string} Hostname sin protocolo
- */
-const extractHostname = (url) => {
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return 'unknown';
-  }
-};
-
-/**
- * Agrega la portada del PDF con información general de la auditoría.
- * @param {jsPDF} doc - Instancia de jsPDF
- * @param {Object} data - Datos de la portada
- */
-const addCoverPage = (doc, { targetUrl, baseDomain, createdAt, globalScore, severityCounts, totalFindings, techStack }) => {
-  doc.setFillColor(...BRAND_COLOR);
-  doc.rect(0, 0, PAGE.WIDTH, 80, 'F');
-
-  doc.setTextColor(255, 255, 255);
-  doc.setFontSize(28);
-  doc.text('Informe de Auditoría', PAGE.MARGIN, 35);
-  doc.setFontSize(14);
-  doc.text('Plataforma de Auditoría Frontend', PAGE.MARGIN, 50);
-
-  doc.setTextColor(0, 0, 0);
-  doc.setFontSize(12);
-  let y = 100;
-
-  doc.text(`URL: ${targetUrl}`, PAGE.MARGIN, y);
-  y += 10;
-  doc.text(`Dominio: ${baseDomain}`, PAGE.MARGIN, y);
-  y += 10;
-  doc.text(`Fecha: ${new Date(createdAt).toLocaleString('es-CO')}`, PAGE.MARGIN, y);
-  y += 10;
-  doc.text(`Puntuación Global: ${globalScore?.toFixed(1) ?? '—'}`, PAGE.MARGIN, y);
-  y += 10;
-  doc.text(`Total Hallazgos: ${totalFindings}`, PAGE.MARGIN, y);
-  y += 15;
-
-  const frameworks = techStack.frameworks || [];
-  const server = techStack.server || [];
-  if (frameworks.length > 0 || server.length > 0) {
-    doc.text(`Stack: ${[...frameworks, ...server].join(', ')}`, PAGE.MARGIN, y);
-    y += 15;
+    if (i > 0) doc.addPage();
+    doc.addImage(imgData, 'PNG', 0, 0, imgWidth, imgHeight);
   }
 
-  doc.setFontSize(10);
-  Object.entries(severityCounts).forEach(([sev, count]) => {
-    doc.text(`${SEVERITY_LABELS[sev]}: ${count}`, PAGE.MARGIN, y);
-    y += 7;
-  });
+  // Limpiar iframe
+  document.body.removeChild(iframe);
+
+  // Descargar PDF
+  const domain = new URL(execution.targetUrl).hostname;
+  const date = new Date().toISOString().split('T')[0];
+  doc.save(`audit-${domain}-${date}.pdf`);
 };
 
-/**
- * Agrega la sección de resumen ejecutivo.
- * @param {jsPDF} doc - Instancia de jsPDF
- * @param {Object} data - Datos del resumen
- */
-const addExecutiveSummary = (doc, { agentResults, globalScore, severityCounts, totalFindings }) => {
-  doc.addPage();
-  doc.setFontSize(18);
-  doc.setTextColor(...BRAND_COLOR);
-  doc.text('Resumen Ejecutivo', PAGE.MARGIN, 25);
-
-  doc.setTextColor(0, 0, 0);
-  doc.setFontSize(11);
-  let y = 40;
-
-  doc.text(`Puntuación Global: ${globalScore?.toFixed(1) ?? '—'} / 100`, PAGE.MARGIN, y);
-  y += 10;
-  doc.text(`Total de Hallazgos: ${totalFindings}`, PAGE.MARGIN, y);
-  y += 15;
-
-  const completedAgents = agentResults.filter((r) => r.status === 'completed');
-  if (completedAgents.length > 0) {
-    doc.autoTable({
-      startY: y,
-      head: [['Agente', 'Puntuación', 'Hallazgos']],
-      body: completedAgents.map((r) => [
-        AGENT_LABELS[r.agentName] || r.agentName,
-        r.agentScore?.toFixed(1) ?? '—',
-        r.findings?.length ?? 0,
-      ]),
-      ...TABLE_STYLES,
-    });
-  }
-};
-
-/**
- * Agrega la sección de páginas descubiertas.
- * @param {jsPDF} doc - Instancia de jsPDF
- * @param {Array<Object>} pages - Páginas descubiertas
- */
-const addDiscoveredPages = (doc, pages) => {
-  if (pages.length === 0) return;
-
-  doc.addPage();
-  doc.setFontSize(18);
-  doc.setTextColor(...BRAND_COLOR);
-  doc.text('Páginas Descubiertas', PAGE.MARGIN, 25);
-
-  doc.autoTable({
-    startY: 35,
-    head: [['#', 'URL', 'Título']],
-    body: pages.map((p, i) => [i + 1, p.url, p.title || '—']),
-    ...TABLE_STYLES,
-  });
-};
-
-/**
- * Agrega hallazgos por cada agente completado.
- * @param {jsPDF} doc - Instancia de jsPDF
- * @param {Array<Object>} agentResults - Resultados de agentes
- */
-const addAgentFindings = (doc, agentResults) => {
-  const completed = agentResults.filter((r) => r.status === 'completed');
-
-  completed.forEach((result) => {
-    if (!result.findings || result.findings.length === 0) return;
-
-    doc.addPage();
-    doc.setFontSize(16);
-    doc.setTextColor(...BRAND_COLOR);
-    doc.text(`${AGENT_LABELS[result.agentName] || result.agentName} — Hallazgos`, PAGE.MARGIN, 25);
-
-    doc.setFontSize(10);
-    doc.setTextColor(0, 0, 0);
-    doc.text(`Puntuación: ${result.agentScore?.toFixed(1) ?? '—'}`, PAGE.MARGIN, 35);
-
-    doc.autoTable({
-      startY: 42,
-      head: [['ID', 'Severidad', 'Descripción', 'Recomendación']],
-      body: result.findings.map((f) => [
-        f.findingId,
-        SEVERITY_LABELS[f.severity] || f.severity,
-        f.description,
-        f.recommendation || '—',
-      ]),
-      ...TABLE_STYLES,
-      columnStyles: {
-        2: { cellWidth: 70 },
-        3: { cellWidth: 60 },
-      },
-    });
-  });
-};
-
-/**
- * Agrega sección de cabeceras de seguridad y pruebas de inyección.
- * @param {jsPDF} doc - Instancia de jsPDF
- * @param {Array<Object>} agentResults - Resultados de agentes
- */
-const addSecuritySection = (doc, agentResults) => {
-  const secResult = agentResults.find((r) => r.agentName === 'security' && r.status === 'completed');
-  if (!secResult) return;
-
-  const headers = secResult.summary?.headers;
-  if (headers && headers.length > 0) {
-    doc.addPage();
-    doc.setFontSize(16);
-    doc.setTextColor(...BRAND_COLOR);
-    doc.text('Cabeceras de Seguridad', PAGE.MARGIN, 25);
-
-    doc.autoTable({
-      startY: 35,
-      head: [['Cabecera', 'Valor', 'Estado']],
-      body: headers.map((h) => [h.header, h.value || '—', h.status]),
-      ...TABLE_STYLES,
-    });
-  }
-
-  const injections = secResult.summary?.injectionTests;
-  if (injections && injections.length > 0) {
-    const startY = doc.lastAutoTable?.finalY ? doc.lastAutoTable.finalY + 15 : 35;
-    doc.setFontSize(14);
-    doc.setTextColor(...BRAND_COLOR);
-    doc.text('Pruebas de Inyección', PAGE.MARGIN, startY);
-
-    doc.autoTable({
-      startY: startY + 10,
-      head: [['Tipo', 'Payload', 'Resultado']],
-      body: injections.map((t) => [t.type, t.payload, t.result]),
-      ...TABLE_STYLES,
-    });
-  }
-};
-
-/**
- * Agrega sección de tarjetas de rendimiento.
- * @param {jsPDF} doc - Instancia de jsPDF
- * @param {Array<Object>} agentResults - Resultados de agentes
- */
-const addPerformanceSection = (doc, agentResults) => {
-  const perfResult = agentResults.find((r) => r.agentName === 'performance' && r.status === 'completed');
-  if (!perfResult?.summary?.pages) return;
-
-  doc.addPage();
-  doc.setFontSize(16);
-  doc.setTextColor(...BRAND_COLOR);
-  doc.text('Rendimiento — Core Web Vitals', PAGE.MARGIN, 25);
-
-  const metrics = ['lcp', 'cls', 'fcp', 'tti'];
-  const body = perfResult.summary.pages.map((p) => {
-    const row = [p.url || p.pageUrl || '—'];
-    metrics.forEach((m) => {
-      const metric = p.metrics?.[m] || p[m];
-      row.push(metric ? `${metric.value} (${metric.rating})` : '—');
-    });
-    return row;
-  });
-
-  doc.autoTable({
-    startY: 35,
-    head: [['Página', 'LCP', 'CLS', 'FCP', 'TTI']],
-    body,
-    ...TABLE_STYLES,
-  });
-};
-
-/**
- * Agrega capturas de pantalla al PDF.
- * @param {jsPDF} doc - Instancia de jsPDF
- * @param {Array<Object>} pages - Páginas con capturas base64
- */
-const addScreenshots = (doc, pages) => {
-  const withScreenshots = pages.filter((p) => p.screenshotBase64);
-  if (withScreenshots.length === 0) return;
-
-  doc.addPage();
-  doc.setFontSize(16);
-  doc.setTextColor(...BRAND_COLOR);
-  doc.text('Capturas de Pantalla', PAGE.MARGIN, 25);
-
-  let y = 35;
-  withScreenshots.forEach((page) => {
-    if (y + 90 > PAGE.HEIGHT - PAGE.MARGIN) {
-      doc.addPage();
-      y = 25;
-    }
-
-    try {
-      doc.setFontSize(9);
-      doc.setTextColor(0, 0, 0);
-      doc.text(page.title || page.url, PAGE.MARGIN, y);
-      y += 5;
-      doc.addImage(`data:image/png;base64,${page.screenshotBase64}`, 'PNG', PAGE.MARGIN, y, PAGE.CONTENT_WIDTH, 80);
-      y += 90;
-    } catch {
-      y += 10;
-    }
-  });
-};
-
-/**
- * Agrega sección de recomendaciones priorizadas P1–P4.
- * @param {jsPDF} doc - Instancia de jsPDF
- * @param {Array<Object>} agentResults - Resultados de agentes
- */
-const addRecommendations = (doc, agentResults) => {
-  const allFindings = agentResults.flatMap((r) => r.findings || []);
-  const withRec = allFindings.filter((f) => f.recommendation);
-  if (withRec.length === 0) return;
-
-  doc.addPage();
-  doc.setFontSize(16);
-  doc.setTextColor(...BRAND_COLOR);
-  doc.text('Recomendaciones', PAGE.MARGIN, 25);
-
-  const grouped = {};
-  withRec.forEach((f) => {
-    const p = PRIORITY_MAP[f.severity] || 'P4';
-    if (!grouped[p]) grouped[p] = [];
-    grouped[p].push(f);
-  });
-
-  const rows = [];
-  ['P1', 'P2', 'P3', 'P4'].forEach((priority) => {
-    (grouped[priority] || []).forEach((f) => {
-      rows.push([priority, f.findingId, SEVERITY_LABELS[f.severity] || f.severity, f.recommendation]);
-    });
-  });
-
-  doc.autoTable({
-    startY: 35,
-    head: [['Prioridad', 'ID', 'Severidad', 'Recomendación']],
-    body: rows,
-    ...TABLE_STYLES,
-    columnStyles: {
-      3: { cellWidth: 90 },
-    },
-  });
-};
+export default generatePdf;
