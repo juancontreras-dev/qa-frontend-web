@@ -1,0 +1,22 @@
+{
+  "name": "frontend-audit-platform",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Plataforma de Auditoría Frontend — sistema de diagnóstico multi-agente",
+  "workspaces": [
+    "packages/frontend",
+    "packages/backend"
+  ],
+  "scripts": {
+    "dev:frontend": "npm run dev --workspace=packages/frontend",
+    "dev:backend": "npm run dev --workspace=packages/backend",
+    "test:frontend": "npm run test --workspace=packages/frontend",
+    "test:backend": "npm run test --workspace=packages/backend",
+    "test": "npm run test:frontend && npm run test:backend",
+    "build:frontend": "npm run build --workspace=packages/frontend",
+    "lint": "npm run lint --workspaces --if-present"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
