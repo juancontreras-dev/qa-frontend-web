@@ -7,7 +7,6 @@ const { errorHandler } = require('./shared/middleware/error-handler');
 const executionRouter = require('./executions/execution-router');
 const domainRouter = require('./domains/domain-router');
 const { logger } = require('./shared/utils/logger');
-const { pool } = require('./shared/database/pool');
 
 const app = express();
 const PORT = parseInt(process.env.PORT, 10) || 4000;
@@ -53,7 +52,6 @@ const stopServer = async () => {
   if (server) {
     await new Promise((resolve) => server.close(resolve));
   }
-  await pool.end();
   logger.info('Server stopped');
 };
 

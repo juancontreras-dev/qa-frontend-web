@@ -2,9 +2,10 @@ const BaseAgent = require('./base-agent');
 const { logger } = require('../shared/utils/logger');
 
 /**
- * Accessibility Agent — evaluates WCAG compliance using Lighthouse and DOM checks.
- * Prefix: AC-
- * Detects: missing alts, unnamed buttons, missing labels, viewport issues, contrast.
+ * Accessibility Agent — evalúa cumplimiento WCAG usando Lighthouse + checks DOM.
+ * Ejecuta Lighthouse en modo accesibilidad por página y complementa con
+ * verificaciones DOM directas: alt faltantes, botones sin nombre, labels, viewport.
+ * Prefijo: AC-
  */
 class AccessibilityAgent extends BaseAgent {
   constructor() {
@@ -12,183 +13,202 @@ class AccessibilityAgent extends BaseAgent {
   }
 
   /**
-   * Analyze pages for accessibility issues.
-   * @param {Array<Object>} pages - Discovered pages
-   * @param {Object} [browserContext] - MCP Playwright browser context
-   * @returns {Promise<{ agentScore: number, findings: Array<Object>, summary: Object }>}
+   * Analiza las páginas descubiertas evaluando accesibilidad.
+   * @param {Array<{url: string, title: string}>} pages - Páginas descubiertas
+   * @param {import('playwright').BrowserContext} browserContext - Contexto Playwright
+   * @returns {Promise<{agentScore: number, findings: Array, summary: Object}>}
    */
   async analyze(pages, browserContext) {
     const findings = [];
+    const lighthouseScores = [];
 
     for (const page of pages) {
       try {
-        const pageFindings = await this.analyzePage(page, browserContext);
-        findings.push(...pageFindings);
-      } catch (error) {
-        logger.warn('AccessibilityAgent: page analysis failed', {
-          url: page.url,
-          error: error.message
-        });
+        const lhScore = await this._analyzePage(page, browserContext, findings);
+        if (lhScore !== null) lighthouseScores.push(lhScore);
+      } catch (err) {
+        logger.warn('AccessibilityAgent: page analysis failed', { url: page.url, error: err.message });
       }
     }
 
-    const agentScore = this.calculateScore(findings);
-    const summary = this.buildSummary(findings);
+    const penaltyScore = this.calculateScore(findings);
+    const avgLighthouse = lighthouseScores.length > 0
+      ? lighthouseScores.reduce((a, b) => a + b, 0) / lighthouseScores.length
+      : 100;
+    const agentScore = Math.round(((penaltyScore + avgLighthouse) / 2) * 100) / 100;
+
+    const summary = {
+      totalFindings: findings.length,
+      bySeverity: this._countBySeverity(findings),
+      lighthouseAvgScore: Math.round(avgLighthouse * 100) / 100
+    };
 
     return { agentScore, findings, summary };
   }
 
   /**
-   * Analyze a single page for accessibility issues.
-   * @param {Object} pageInfo - Page info object
-   * @param {Object} [browserContext] - Browser context
-   * @returns {Promise<Array<Object>>} Findings for this page
+   * Analiza una página: Lighthouse accesibilidad + checks DOM.
+   * @param {{url: string}} page
+   * @param {import('playwright').BrowserContext} browserContext
+   * @param {Array} findings
+   * @returns {Promise<number|null>} Lighthouse accessibility score (0-100)
    */
-  async analyzePage(pageInfo, browserContext) {
-    const findings = [];
-    const pageUrl = pageInfo.url;
+  async _analyzePage(page, browserContext, findings) {
+    const pageUrl = page.url;
+    let lighthouseScore = null;
 
-    if (!browserContext) {
-      return findings;
-    }
-
+    // 1. Ejecutar Lighthouse accesibilidad
     try {
-      const page = await browserContext.newPage();
-      await page.goto(pageUrl, { waitUntil: 'networkidle', timeout: 30000 });
+      const lhResult = await this._runLighthouse(pageUrl);
+      if (lhResult) {
+        lighthouseScore = (lhResult.categories?.accessibility?.score || 0) * 100;
+        logger.info('Lighthouse accessibility audit completed', { pageUrl, lighthouseScore });
 
-      // Check for images without alt attributes
-      const missingAlts = await page.evaluate(() => {
-        const imgs = Array.from(document.querySelectorAll('img:not([alt])'));
-        return imgs.map((img) => img.src || img.outerHTML.substring(0, 100));
-      });
-
-      for (const img of missingAlts) {
-        findings.push({
-          findingId: this.generateFindingId(),
-          severity: 'high',
-          description: `Imagen sin atributo alt: ${img}`,
-          pageUrl,
-          recommendation: 'Agregar atributo alt descriptivo a la imagen',
-          metadata: { element: img }
-        });
+        // Extraer hallazgos de Lighthouse
+        const audits = lhResult.audits || {};
+        this._processLighthouseAudits(audits, pageUrl, findings);
       }
-
-      // Check for buttons without accessible names
-      const unnamedButtons = await page.evaluate(() => {
-        const buttons = Array.from(document.querySelectorAll('button'));
-        return buttons
-          .filter((btn) => !btn.textContent.trim() && !btn.getAttribute('aria-label') && !btn.getAttribute('title'))
-          .map((btn) => btn.outerHTML.substring(0, 100));
-      });
-
-      for (const btn of unnamedButtons) {
-        findings.push({
-          findingId: this.generateFindingId(),
-          severity: 'high',
-          description: `Botón sin nombre accesible: ${btn}`,
-          pageUrl,
-          recommendation: 'Agregar texto visible, aria-label o title al botón',
-          metadata: { element: btn }
-        });
-      }
-
-      // Check for form inputs without labels
-      const missingLabels = await page.evaluate(() => {
-        const inputs = Array.from(document.querySelectorAll('input:not([type="hidden"]), select, textarea'));
-        return inputs
-          .filter((input) => {
-            const id = input.id;
-            const hasLabel = id && document.querySelector(`label[for="${id}"]`);
-            const hasAriaLabel = input.getAttribute('aria-label');
-            const hasAriaLabelledBy = input.getAttribute('aria-labelledby');
-            const wrappedInLabel = input.closest('label');
-            return !hasLabel && !hasAriaLabel && !hasAriaLabelledBy && !wrappedInLabel;
-          })
-          .map((input) => input.outerHTML.substring(0, 100));
-      });
-
-      for (const input of missingLabels) {
-        findings.push({
-          findingId: this.generateFindingId(),
-          severity: 'medium',
-          description: `Campo de formulario sin etiqueta asociada: ${input}`,
-          pageUrl,
-          recommendation: 'Asociar una etiqueta <label> al campo de formulario',
-          metadata: { element: input }
-        });
-      }
-
-      // Check viewport meta tag
-      const viewportIssue = await page.evaluate(() => {
-        const meta = document.querySelector('meta[name="viewport"]');
-        if (!meta) return 'missing';
-        const content = meta.getAttribute('content') || '';
-        if (content.includes('user-scalable=no') || content.includes('maximum-scale=1')) {
-          return 'restrictive';
-        }
-        return null;
-      });
-
-      if (viewportIssue === 'missing') {
-        findings.push({
-          findingId: this.generateFindingId(),
-          severity: 'medium',
-          description: 'Meta viewport no configurado',
-          pageUrl,
-          recommendation: 'Agregar <meta name="viewport" content="width=device-width, initial-scale=1">',
-          metadata: { issue: 'missing_viewport' }
-        });
-      } else if (viewportIssue === 'restrictive') {
-        findings.push({
-          findingId: this.generateFindingId(),
-          severity: 'medium',
-          description: 'Meta viewport restringe el zoom del usuario',
-          pageUrl,
-          recommendation: 'Eliminar user-scalable=no y maximum-scale=1 del viewport',
-          metadata: { issue: 'restrictive_viewport' }
-        });
-      }
-
-      // Check for meta description
-      const missingDescription = await page.evaluate(() => {
-        return !document.querySelector('meta[name="description"]');
-      });
-
-      if (missingDescription) {
-        findings.push({
-          findingId: this.generateFindingId(),
-          severity: 'low',
-          description: 'Meta description faltante',
-          pageUrl,
-          recommendation: 'Agregar <meta name="description"> con descripción de la página',
-          metadata: { issue: 'missing_meta_description' }
-        });
-      }
-
-      await page.close();
-    } catch (error) {
-      logger.warn('AccessibilityAgent: page navigation failed', {
-        url: pageUrl,
-        error: error.message
-      });
+    } catch (lhErr) {
+      logger.warn('Lighthouse accessibility audit failed', { pageUrl, error: lhErr.message });
     }
 
-    return findings;
+    // 2. Checks DOM directos via Playwright
+    if (browserContext) {
+      try {
+        await this._runDomChecks(pageUrl, browserContext, findings);
+      } catch (domErr) {
+        logger.warn('DOM accessibility checks failed', { pageUrl, error: domErr.message });
+      }
+    }
+
+    return lighthouseScore;
   }
 
   /**
-   * Build a summary of findings by severity.
-   * @param {Array<Object>} findings - All findings
-   * @returns {Object} Summary with totalFindings and bySeverity counts
+   * Ejecuta Lighthouse en modo accesibilidad.
+   * @param {string} url
+   * @returns {Promise<Object|null>}
    */
-  buildSummary(findings) {
-    const bySeverity = { critical: 0, high: 0, medium: 0, low: 0, informative: 0 };
-    for (const f of findings) {
-      if (bySeverity[f.severity] !== undefined) {
-        bySeverity[f.severity]++;
+  async _runLighthouse(url) {
+    const { runLighthouse } = require('../shared/utils/run-lighthouse');
+    return runLighthouse(url, { onlyCategories: ['accessibility'] });
+  }
+
+  /**
+   * Procesa auditorías de Lighthouse para extraer hallazgos de accesibilidad.
+   * @param {Object} audits - Auditorías de Lighthouse
+   * @param {string} pageUrl
+   * @param {Array} findings
+   */
+  _processLighthouseAudits(audits, pageUrl, findings) {
+    // Contraste de color
+    if (audits['color-contrast'] && audits['color-contrast'].score === 0) {
+      const items = audits['color-contrast'].details?.items || [];
+      for (const item of items.slice(0, 5)) {
+        findings.push({
+          findingId: this.generateFindingId(),
+          severity: 'high',
+          description: `Contraste de color insuficiente: ${item.node?.snippet || 'elemento desconocido'}`,
+          pageUrl,
+          recommendation: 'Ajustar colores para cumplir ratio mínimo WCAG AA (4.5:1)',
+          metadata: { type: 'insufficientContrast', source: 'lighthouse' }
+        });
       }
     }
-    return { totalFindings: findings.length, bySeverity };
+
+    // Imágenes sin alt (desde Lighthouse)
+    if (audits['image-alt'] && audits['image-alt'].score === 0) {
+      const items = audits['image-alt'].details?.items || [];
+      for (const item of items.slice(0, 5)) {
+        findings.push({
+          findingId: this.generateFindingId(),
+          severity: 'high',
+          description: `Imagen sin alt (Lighthouse): ${item.node?.snippet || 'imagen'}`,
+          pageUrl,
+          recommendation: 'Agregar atributo alt descriptivo',
+          metadata: { type: 'missingAlt', source: 'lighthouse' }
+        });
+      }
+    }
+
+    // Labels faltantes (desde Lighthouse)
+    if (audits['label'] && audits['label'].score === 0) {
+      const items = audits['label'].details?.items || [];
+      for (const item of items.slice(0, 5)) {
+        findings.push({
+          findingId: this.generateFindingId(),
+          severity: 'medium',
+          description: `Campo sin label (Lighthouse): ${item.node?.snippet || 'campo'}`,
+          pageUrl,
+          recommendation: 'Asociar una etiqueta <label> al campo',
+          metadata: { type: 'missingLabel', source: 'lighthouse' }
+        });
+      }
+    }
+  }
+
+  /**
+   * Ejecuta verificaciones DOM directas via Playwright.
+   * @param {string} pageUrl
+   * @param {import('playwright').BrowserContext} browserContext
+   * @param {Array} findings
+   */
+  async _runDomChecks(pageUrl, browserContext, findings) {
+    const pwPage = await browserContext.newPage();
+    await pwPage.goto(pageUrl, { waitUntil: 'networkidle', timeout: 30000 });
+
+    // Botones sin nombre accesible
+    const unnamedButtons = await pwPage.evaluate(() => {
+      return Array.from(document.querySelectorAll('button'))
+        .filter(btn => !btn.textContent.trim() && !btn.getAttribute('aria-label') && !btn.getAttribute('title'))
+        .map(btn => btn.outerHTML.substring(0, 100));
+    });
+    for (const btn of unnamedButtons) {
+      findings.push({
+        findingId: this.generateFindingId(),
+        severity: 'high',
+        description: `Botón sin nombre accesible: ${btn}`,
+        pageUrl,
+        recommendation: 'Agregar texto, aria-label o title al botón',
+        metadata: { type: 'unnamedButton', source: 'dom' }
+      });
+    }
+
+    // Viewport restrictivo
+    const viewportIssue = await pwPage.evaluate(() => {
+      const meta = document.querySelector('meta[name="viewport"]');
+      if (!meta) return 'missing';
+      const content = meta.getAttribute('content') || '';
+      if (content.includes('user-scalable=no') || content.includes('maximum-scale=1')) return 'restrictive';
+      return null;
+    });
+    if (viewportIssue) {
+      findings.push({
+        findingId: this.generateFindingId(),
+        severity: 'medium',
+        description: viewportIssue === 'missing' ? 'Meta viewport faltante' : 'Meta viewport restringe el zoom',
+        pageUrl,
+        recommendation: viewportIssue === 'missing'
+          ? 'Agregar <meta name="viewport" content="width=device-width, initial-scale=1">'
+          : 'Eliminar user-scalable=no y maximum-scale=1',
+        metadata: { type: 'viewport', issue: viewportIssue, source: 'dom' }
+      });
+    }
+
+    await pwPage.close();
+  }
+
+  /**
+   * Cuenta hallazgos por severidad.
+   * @param {Array} findings
+   * @returns {Object}
+   */
+  _countBySeverity(findings) {
+    const counts = { critical: 0, high: 0, medium: 0, low: 0, informative: 0 };
+    for (const f of findings) {
+      if (counts[f.severity] !== undefined) counts[f.severity]++;
+    }
+    return counts;
   }
 }
 
