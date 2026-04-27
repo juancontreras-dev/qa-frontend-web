@@ -86,8 +86,7 @@ const runExecution = async (executionId) => {
     const agentResults = await dispatchAgents(executionId, execution.agentsRequested, pages, context);
 
     // Phase 3: Calculate global score
-    const scores = agentResults.filter(r => r.agentScore !== null).map(r => r.agentScore);
-    const globalScore = calculateGlobalScore(scores);
+    const globalScore = calculateGlobalScore(agentResults);
 
     // Phase 4: Persist results
     const discoveredPages = pages.map(p => ({ url: p.url, title: p.title }));
