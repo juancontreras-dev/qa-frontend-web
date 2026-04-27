@@ -56,16 +56,60 @@ const AnalysisPage = () => {
 
       <UrlInput value={url} onChange={setUrl} />
 
+      {selectedAgents.length === 0 && (
+        <div
+          className="sb-ui-card sb-ui-card--outlined"
+          role="alert"
+          style={{
+            marginTop: '1rem',
+            borderColor: 'var(--sb-ui-color-feedback-warning-base, #f5c400)',
+            borderWidth: '2px',
+          }}
+        >
+          <div className="sb-ui-card__body">
+            <div className="sb-ui-card__content" style={{ flexDirection: 'row', alignItems: 'center', gap: '0.75rem' }}>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  width: '40px',
+                  height: '40px',
+                  borderRadius: '50%',
+                  backgroundColor: 'var(--sb-ui-color-feedback-warning-L300, #fff6d4)',
+                  flexShrink: 0,
+                }}
+              >
+                <i
+                  className="fa-solid fa-triangle-exclamation"
+                  style={{ fontSize: '1.125rem', color: 'var(--sb-ui-color-feedback-warning-D200, #c9a200)' }}
+                  aria-hidden="true"
+                />
+              </div>
+              <div>
+                <p className="sb-ui-card__title" style={{ marginBottom: '0.25rem' }}>
+                  Sin agentes seleccionados
+                </p>
+                <p className="sb-ui-card__description">
+                  Selecciona al menos un agente de análisis para poder iniciar la auditoría. Cada agente evalúa un aspecto diferente de la aplicación web.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div style={{ marginTop: '1.5rem' }}>
         <AgentSelector selected={selectedAgents} onChange={setSelectedAgents} />
       </div>
 
-      <div style={{ marginTop: '1.5rem' }}>
+      <div style={{ marginTop: '1.5rem', display: 'flex', justifyContent: 'center' }}>
         <button
-          className="sb-ui-btn sb-ui-btn--primary"
+          className={`sb-ui-button sb-ui-button--primary sb-ui-button--fill sb-ui-button--icon-left${startMutation.isPending ? ' sb-ui-button--loading' : ''}`}
           onClick={handleStart}
           disabled={isRunning || selectedAgents.length === 0 || !url || startMutation.isPending}
         >
+          <i className="fa-solid fa-play" aria-hidden="true" />
           {startMutation.isPending ? 'Iniciando...' : 'Iniciar Auditoría'}
         </button>
       </div>

@@ -49,7 +49,8 @@ const ReportPage = () => {
     <div className="sb-ui-container">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem' }}>
         <h1 className="sb-ui-heading sb-ui-heading--h1">Informe de Auditoría</h1>
-        <button className="sb-ui-btn sb-ui-btn--primary" onClick={handleDownloadPdf}>
+        <button className="sb-ui-button sb-ui-button--primary sb-ui-button--fill sb-ui-button--icon-left" onClick={handleDownloadPdf}>
+          <i className="fa-solid fa-file-pdf" aria-hidden="true" />
           Descargar PDF
         </button>
       </div>
